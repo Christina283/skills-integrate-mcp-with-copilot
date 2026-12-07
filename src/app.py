@@ -5,11 +5,20 @@ A super simple FastAPI application that allows students to view and sign up
 for extracurricular activities at Mergington High School.
 """
 
-from fastapi import FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import RedirectResponse
+from pydantic import BaseModel
 import os
 from pathlib import Path
+
+from src.auth import (
+    User,
+    authenticate_user,
+    create_access_token,
+    get_current_user,
+    require_roles,
+)
 
 app = FastAPI(title="Mergington High School API",
               description="API for viewing and signing up for extracurricular activities")
@@ -88,9 +97,60 @@ def get_activities():
     return activities
 
 
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+
+@app.post("/auth/login")
+def login(credentials: LoginRequest):
+    user = authenticate_user(credentials.username, credentials.password)
+    if user is None:
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+    return {"access_token": create_access_token(user), "token_type": "bearer"}
+
+
+@app.get("/auth/me")
+def get_authenticated_user(user: User = Depends(get_current_user)):
+    return {"username": user.username, "role": user.role}
+
+
+@app.get("/dashboard")
+def get_dashboard(user: User = Depends(get_current_user)):
+    dashboard_content = {
+        "student": {
+            "title": "Student dashboard",
+            "description": "View activities and manage your own registrations.",
+        },
+        "faculty": {
+            "title": "Faculty dashboard",
+            "description": "Manage activity registrations for students.",
+        },
+        "administrator": {
+            "title": "Administrator dashboard",
+            "description": "Manage activity registrations and school operations.",
+        },
+    }
+    return {
+        "username": user.username,
+        "role": user.role,
+        **dashboard_content[user.role],
+    }
+
+
 @app.post("/activities/{activity_name}/signup")
-def signup_for_activity(activity_name: str, email: str):
+def signup_for_activity(
+    activity_name: str,
+    email: str,
+    user: User = Depends(get_current_user),
+):
     """Sign up a student for an activity"""
+    if user.role == "student" and email.casefold() != user.username.casefold():
+        raise HTTPException(
+            status_code=403,
+            detail="Students can only sign themselves up.",
+        )
+
     # Validate activity exists
     if activity_name not in activities:
         raise HTTPException(status_code=404, detail="Activity not found")
@@ -111,7 +171,11 @@ def signup_for_activity(activity_name: str, email: str):
 
 
 @app.delete("/activities/{activity_name}/unregister")
-def unregister_from_activity(activity_name: str, email: str):
+def unregister_from_activity(
+    activity_name: str,
+    email: str,
+    user: User = Depends(require_roles("faculty", "administrator")),
+):
     """Unregister a student from an activity"""
     # Validate activity exists
     if activity_name not in activities:
